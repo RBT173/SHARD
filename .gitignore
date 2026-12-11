@@ -10,3 +10,5 @@ venv/
 .DS_Store
 .vscode/
 .idea/
+desktop.ini
+toy_images/
