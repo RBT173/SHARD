@@ -2,7 +2,7 @@
 Toy pair generator (Owner: Raghad)
 Cuts each image into a straight 3x3 grid and builds 5-class pair samples:
   0 right, 1 left, 2 above, 3 below, 4 none
-Each sample = piece A and piece B (64x64 each) side by side -> 64x128 image.
+Each sample = 'plus' layout: A in the centre, B copied on all 4 sides -> 192x192 image.
 Usage (from repo root):  python src/make_toy_pairs.py --src toy_images --out data/toy_pairs
 """
 import argparse, csv, os, random
@@ -35,9 +35,19 @@ def relation(a, b):
 
 
 def make_pair_image(pa, pb):
-    pa = cv2.resize(pa, (PIECE, PIECE), interpolation=cv2.INTER_AREA)
-    pb = cv2.resize(pb, (PIECE, PIECE), interpolation=cv2.INTER_AREA)
-    return np.hstack([pa, pb])
+    """'Plus' layout: A in the centre, a copy of B on each of its 4 sides.
+    Every candidate boundary is now physically touching, so all 4 directions
+    are equally easy to see. The class = which side has the seamless join (or none)."""
+    P = PIECE
+    pa = cv2.resize(pa, (P, P), interpolation=cv2.INTER_AREA)
+    pb = cv2.resize(pb, (P, P), interpolation=cv2.INTER_AREA)
+    canvas = np.zeros((3 * P, 3 * P, 3), np.uint8)   # 192 x 192, black corners
+    canvas[P:2 * P, P:2 * P] = pa        # A in the centre
+    canvas[P:2 * P, 2 * P:3 * P] = pb    # B on the right
+    canvas[P:2 * P, 0:P] = pb            # B on the left
+    canvas[0:P, P:2 * P] = pb            # B above
+    canvas[2 * P:3 * P, P:2 * P] = pb    # B below
+    return canvas
 
 
 def main(src, out, seed=42):
