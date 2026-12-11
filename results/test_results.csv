@@ -1,0 +1,5 @@
+run,model,test_acc,test_precision,test_recall,test_f1,params_M,model_MB,ms_per_pair,device,test_samples
+efficientnet_b0_lr0.0003_b64_adamw_do0.3_wd0.0001_plus,efficientnet_b0,0.8896,0.8914,0.8817,0.8862,4.01,16.4,8.689,cuda,1440
+mobilenetv3_lr0.001_b64_adamw_do0.3_wd0.0001_plus,mobilenetv3,0.9111,0.8913,0.9369,0.9122,1.52,6.2,1.766,cuda,1440
+resnet18_lr0.0003_b64_adamw_do0.3_wd0.0001_plus,resnet18,0.9229,0.9338,0.9092,0.921,11.18,44.8,1.881,cuda,1440
+convnext_tiny_lr0.0001_b64_adamw_do0.3_wd0.0001_plus,convnext_tiny,0.9625,0.9582,0.9675,0.9627,27.82,111.4,4.141,cuda,1440
