@@ -13,10 +13,14 @@ How it works:
                       the pieces already placed, never growing past rows x cols.
   4. Every join keeps its confidence, so the app can mark weak joins in red.
 
+  5. assemble_multistart(): runs step 3 once from EVERY piece and keeps the most
+                      confident result (fixes 'shifted' failures).
+
 Demo (from repo root):
   python src/assemble.py                          -> random unseen COCO image, best model
-  python src/assemble.py --image my_photo.jpg --grid 3 --run <run_name>
-Saves results/figures/assembly/<image>_<model>.png
+  python src/assemble.py --image my_photo.jpg --grid 3 --run <run_name> --solver greedy
+  python src/assemble.py --batch 100              -> both solvers on 100 unseen images (report numbers)
+Saves results/figures/assembly/<image>_<model>_<grid>_<solver>.png  /  results/assembly_<model>_<grid>.csv
 """
 import argparse, os, random, sys, time
 from glob import glob
@@ -73,17 +77,21 @@ def link_score(H, V, a, b, dr, dc):
 
 
 # ---------------------------------------------------------------- 3. greedy placement
-def assemble(H, V, rows, cols):
+def assemble(H, V, rows, cols, seed=None):
     """Returns grid (rows x cols array of piece indices) and a list of joins
-    (piece_a, piece_b, 'h' or 'v', confidence) for every neighbouring pair in the result."""
+    (piece_a, piece_b, 'h' or 'v', confidence) for every neighbouring pair in the result.
+    seed=None: start from the most confident pair. seed=k: start from piece k alone."""
     n = H.shape[0]
     occ = {}                                 # (r, c) -> piece, in free coordinates
-    i, j = np.unravel_index(H.argmax(), H.shape)
-    k, l = np.unravel_index(V.argmax(), V.shape)
-    if H[i, j] >= V[k, l]:
-        occ[(0, 0)], occ[(0, 1)] = int(i), int(j)
+    if seed is not None:
+        occ[(0, 0)] = int(seed)
     else:
-        occ[(0, 0)], occ[(1, 0)] = int(k), int(l)
+        i, j = np.unravel_index(H.argmax(), H.shape)
+        k, l = np.unravel_index(V.argmax(), V.shape)
+        if H[i, j] >= V[k, l]:
+            occ[(0, 0)], occ[(0, 1)] = int(i), int(j)
+        else:
+            occ[(0, 0)], occ[(1, 0)] = int(k), int(l)
 
     while len(occ) < n:
         placed = set(occ.values())
@@ -127,6 +135,22 @@ def assemble(H, V, rows, cols):
     return grid, joins
 
 
+def assemble_multistart(H, V, rows, cols):
+    """Run the greedy solver once from EVERY piece as the starting point and keep the
+    result whose joins have the highest average confidence. Fixes many 'shifted' failures
+    where one early wrong join pushed a whole row/column to the wrong side."""
+    best = None
+    for seed in range(H.shape[0]):
+        grid, joins = assemble(H, V, rows, cols, seed=seed)
+        score = np.mean([conf for *_, conf in joins])
+        if best is None or score > best[0]:
+            best = (score, grid, joins)
+    return best[1], best[2]
+
+
+SOLVERS = {"greedy": assemble, "multistart": assemble_multistart}
+
+
 # ---------------------------------------------------------------- 4. render + score
 def render(pieces, grid, joins=None, threshold=0.6, tile=None):
     """Stitch pieces into one image. Joins below the threshold get a red line."""
@@ -166,17 +190,28 @@ def puzzle_metrics(grid, true_pos):
     return direct, good / total
 
 
-# ---------------------------------------------------------------- demo
+# ---------------------------------------------------------------- demo / batch
+def load_puzzle(path, grid_n):
+    img = cv2.imread(path)
+    true_cells = cut_grid(img, grid_n)                     # {(r, c): piece}
+    order = list(true_cells)
+    random.shuffle(order)                                  # shuffle so the model can't cheat
+    pieces = [true_cells[k] for k in order]
+    true_pos = {i: k for i, k in enumerate(order)}
+    return pieces, true_pos
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--image", default=None, help="any photo; default = random COCO image not used for training")
     ap.add_argument("--run", default=None, help="model run name; default = best validation F1 in results/runs.csv")
     ap.add_argument("--grid", type=int, default=3, help="cut into grid x grid pieces")
+    ap.add_argument("--solver", default="multistart", choices=list(SOLVERS))
+    ap.add_argument("--batch", type=int, default=0, help="test BOTH solvers on N unseen images, print a table")
     ap.add_argument("--threshold", type=float, default=0.6, help="joins below this confidence are drawn red")
     ap.add_argument("--seed", type=int, default=None)
     a = ap.parse_args()
-    if a.seed is not None:
-        random.seed(a.seed)
+    random.seed(a.seed if a.seed is not None else (42 if a.batch else None))
 
     from evaluate import load_model  # imported here so the core functions need no sklearn
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -184,22 +219,47 @@ def main():
         r = pd.read_csv("results/runs.csv")
         r = r[r["run"].apply(lambda x: os.path.exists(f"models/{x}.pt"))]
         a.run = r.sort_values("val_f1").iloc[-1]["run"]
-    if a.image is None:
-        used = set(os.listdir("toy_images")) if os.path.isdir("toy_images") else set()
-        pool = [p for p in glob("data/val2017/*.jpg") if os.path.basename(p) not in used]
-        a.image = random.choice(pool)
-
-    img = cv2.imread(a.image)
-    true_cells = cut_grid(img, a.grid)                     # {(r, c): piece}
-    order = list(true_cells)
-    random.shuffle(order)                                  # shuffle so the model can't cheat
-    pieces = [true_cells[k] for k in order]
-    true_pos = {i: k for i, k in enumerate(order)}
-
+    used = set(os.listdir("toy_images")) if os.path.isdir("toy_images") else set()
+    pool = sorted(p for p in glob("data/val2017/*.jpg") if os.path.basename(p) not in used)
     model = load_model(a.run, device)
+    short = a.run.split("_lr")[0]
+
+    # ---------- batch mode: numbers for the report
+    if a.batch:
+        rows = []
+        for n, path in enumerate(random.sample(pool, a.batch), 1):
+            pieces, true_pos = load_puzzle(path, a.grid)
+            t = time.time()
+            H, V = compatibility(pair_probs(model, pieces, device))
+            cnn_s = time.time() - t
+            for name, solve in SOLVERS.items():
+                t = time.time()
+                grid, joins = solve(H, V, a.grid, a.grid)
+                direct, neigh = puzzle_metrics(grid, true_pos)
+                rows.append(dict(image=os.path.basename(path), model=short, grid=f"{a.grid}x{a.grid}",
+                                 solver=name, direct=direct, neighbor=neigh, perfect=direct == 1,
+                                 weak_joins=sum(c < a.threshold for *_, c in joins),
+                                 seconds=round(cnn_s + time.time() - t, 3)))
+            if n % 10 == 0:
+                print(f"{n}/{a.batch} puzzles done")
+        df = pd.DataFrame(rows)
+        os.makedirs("results", exist_ok=True)
+        out = f"results/assembly_{short}_{a.grid}x{a.grid}.csv"
+        df.to_csv(out, index=False)
+        summary = df.groupby("solver").agg(perfect_pct=("perfect", "mean"), direct=("direct", "mean"),
+                                           neighbor=("neighbor", "mean"), sec_per_puzzle=("seconds", "mean"))
+        summary["perfect_pct"] *= 100
+        print(f"\n{short}, {a.batch} unseen {a.grid}x{a.grid} puzzles")
+        print(summary.round(3).to_string())
+        print(f"\nSaved {out}")
+        return
+
+    # ---------- single demo image
+    path = a.image or random.choice(pool)
+    pieces, true_pos = load_puzzle(path, a.grid)
     t = time.time()
     H, V = compatibility(pair_probs(model, pieces, device))
-    grid, joins = assemble(H, V, a.grid, a.grid)
+    grid, joins = SOLVERS[a.solver](H, V, a.grid, a.grid)
     secs = time.time() - t
     direct, neigh = puzzle_metrics(grid, true_pos)
     weak = sum(conf < a.threshold for *_, conf in joins)
@@ -209,10 +269,10 @@ def main():
     gap = np.full((shuffled.shape[0], 20, 3), 255, np.uint8)
     canvas = np.hstack([shuffled, gap, result])
     os.makedirs("results/figures/assembly", exist_ok=True)
-    name = f"{os.path.splitext(os.path.basename(a.image))[0]}_{a.run.split('_lr')[0]}_{a.grid}x{a.grid}.png"
+    name = f"{os.path.splitext(os.path.basename(path))[0]}_{short}_{a.grid}x{a.grid}_{a.solver}.png"
     cv2.imwrite(f"results/figures/assembly/{name}", canvas)
 
-    print(f"model: {a.run}\nimage: {a.image}  ({a.grid}x{a.grid} = {len(pieces)} pieces)")
+    print(f"model: {a.run} | solver: {a.solver}\nimage: {path}  ({a.grid}x{a.grid} = {len(pieces)} pieces)")
     print(f"direct accuracy {direct:.2f} | neighbor accuracy {neigh:.2f} | "
           f"perfect: {'YES' if direct == 1 else 'no'} | weak joins: {weak} | {secs:.2f} s")
     print(f"saved results/figures/assembly/{name}  (left: shuffled, right: assembled)")

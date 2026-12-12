@@ -12,3 +12,4 @@ venv/
 .idea/
 desktop.ini
 toy_images/
+results/figures/assembly/
